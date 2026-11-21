@@ -1,7 +1,7 @@
 // Picture Machines: the machines that make something you can 3D print. Each one turns the picture into
 // a grid of little columns (how tall the plastic is at every spot), and one mesh builder turns any such
 // grid into a watertight STL file. They give back { out (a preview picture), stats, stl, file }.
-import { clamp, lerp, smooth, pic, luma, blurPlane, resize, flatten, rgb2lab, distance } from './lib.js?v=e8a36fc0';
+import { clamp, lerp, smooth, pic, luma, blurPlane, resize, flatten, rgb2lab, distance } from './lib.js?v=566d155f';
 
 /* ---- the mesh builder -------------------------------------------------------------------------
    nx × ny cells of `res` mm. inside[q] says whether a cell is plastic, H[q] how tall it is (mm).
@@ -178,7 +178,7 @@ export function stamp(src, o, env) {
    Change the filament where the raised layer starts and it prints in two colours. */
 export function tag(src, o, env) {
   const res = 0.2, wmm = o.width, round = o.shape === 'circle', hmm = round ? wmm : wmm * src.h / src.w, top = 6.5, nx = Math.round(wmm / res), ny = Math.round((hmm + top) / res);
-  let p = white(src); const edge = 2.2, pw = Math.round((wmm - edge * 2) / res), ph = Math.round((hmm - edge * 2) / res);
+  let p = white(src); const edge = 2.2, pw = Math.max(1, Math.round((wmm - edge * 2) / res)), ph = Math.max(1, Math.round((hmm - edge * 2) / res));
   const L = luma(resize(p, pw, ph)), inkm = ink(L, pw, ph, o.cut, 0.5 + o.smooth * 0.8), test = shapeTest(o.shape, wmm, hmm), inside = new Uint8Array(nx * ny), H = new Float32Array(nx * ny);
   const body = new Uint8Array(nx * ny);
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {

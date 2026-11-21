@@ -1,7 +1,7 @@
 // Picture Machines: the page. It holds the photo, builds the machine cards and the controls from
 // machines.js, and asks the worker to run a machine whenever something changes. A small preview is
 // made while you play with the settings; the full-size picture is only made when you save.
-import { MACHINES, BY_ID, defaults } from './machines.js?v=e8a36fc0';
+import { MACHINES, BY_ID, defaults } from './machines.js?v=566d155f';
 
 const $ = (s) => document.querySelector(s);
 const el = { drop: $('#drop'), result: $('#result'), view: $('#view'), before: $('#before'), after: $('#after'), wipe: $('#wipe'), busy: $('#busy'), busyText: $('#busyText'), busyBar: $('#busyBar'), stats: $('#stats'),
@@ -14,7 +14,10 @@ const LS = 'picture-machines-v1';
 const saved = (() => { try { return JSON.parse(localStorage.getItem(LS)) || {}; } catch (e) { return {}; } })();
 const state = { id: BY_ID[saved.id] ? saved.id : 'paint', opts: saved.opts && typeof saved.opts === 'object' ? saved.opts : {}, glass: !!saved.glass, spring: !!saved.spring, old: !!saved.old, photo: null, last: null };
 const remember = () => { try { localStorage.setItem(LS, JSON.stringify({ id: state.id, opts: state.opts, glass: state.glass, spring: state.spring, old: state.old })); } catch (e) { /* private window: nothing is remembered */ } };
-const optsOf = (id) => { const o = defaults(id), mine = state.opts[id] || {}; for (const c of BY_ID[id].controls) if (c.id in mine) o[c.id] = mine[c.id]; return o; };
+// a remembered setting is only used if it still fits its knob (an older version may have had other choices or ranges)
+const fits = (c, v) => (c.type === 'range' ? (typeof v === 'number' && isFinite(v) ? Math.min(c.max, Math.max(c.min, v)) : c.def) : c.type === 'toggle' ? (typeof v === 'boolean' ? v : c.def) : (c.opts.some((x) => x[0] === v) ? v : c.def));
+const mineOf = (id) => (state.opts[id] && typeof state.opts[id] === 'object' ? state.opts[id] : {});
+const optsOf = (id) => { const o = defaults(id), mine = mineOf(id); for (const c of BY_ID[id].controls) if (c.id in mine) o[c.id] = fits(c, mine[c.id]); return o; };
 
 /* ---------- the worker ---------- */
 // One runner = one worker. A newer request throws the running one away (the worker is restarted), so a
@@ -23,7 +26,7 @@ function runner() {
   let wk = null, job = 0, drop = null;
   return (id, src, opts, onProgress) => new Promise((done, fail) => {
     if (drop) { wk.terminate(); wk = null; drop(new Error('stale')); drop = null; }
-    if (!wk) wk = new Worker('worker.js?v=e8a36fc0', { type: 'module' });
+    if (!wk) wk = new Worker('worker.js?v=566d155f', { type: 'module' });
     const mine = ++job; drop = fail;
     wk.onmessage = (e) => { const m = e.data; if (m.job !== mine) return; if (m.progress !== undefined) { if (onProgress) onProgress(m.progress); return; } drop = null; if (m.ok) done(m); else fail(new Error(m.error)); };
     wk.onerror = (e) => { drop = null; wk = null; fail(new Error(e.message || 'the worker stopped')); };
@@ -39,18 +42,24 @@ function sourceData(max) {
   const g = c.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high'; g.drawImage(p, 0, 0, c.width, c.height);
   return g.getImageData(0, 0, c.width, c.height);
 }
+const LONG = 5;
+let photoNo = 0;                            // counts the photos, so a card knows whether its little picture is of this one
 async function setPhoto(src) {
   let bmp;
   try {
     const blob = typeof src === 'string' ? await (await fetch(src)).blob() : src;
     bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
   } catch (e) { toast('That is not a picture I can read. Try a JPG or PNG.'); return; }
-  const k = Math.min(1, SIZE.keep / Math.max(bmp.width, bmp.height)), c = document.createElement('canvas');
-  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k); c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  // a very long, thin picture is cut to its middle part (5 to 1 at most): a strip made a machine fall over or build something enormous
+  let sx = 0, sy = 0, sw = bmp.width, sh = bmp.height; const cut = sw > sh * LONG || sh > sw * LONG;
+  if (sw > sh * LONG) { sx = Math.round((sw - sh * LONG) / 2); sw = Math.round(sh * LONG); } else if (sh > sw * LONG) { sy = Math.round((sh - sw * LONG) / 2); sh = Math.round(sw * LONG); }
+  const k = Math.min(1, SIZE.keep / Math.max(sw, sh)), c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(sw * k)); c.height = Math.max(1, Math.round(sh * k)); c.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, c.width, c.height);
   if (bmp.close) bmp.close();
-  state.photo = c; state.last = null;
+  if (cut) toast('That picture is very long, so I used the middle part.');
+  state.photo = c; state.last = null; photoNo++;
   el.drop.hidden = true; el.result.hidden = false; el.newBtn.hidden = false;
-  el.before.width = c.width > 1200 ? Math.round(c.width * 1200 / Math.max(c.width, c.height)) : c.width; el.before.height = Math.round(el.before.width * c.height / c.width);
+  el.before.width = c.width > 1200 ? Math.round(c.width * 1200 / Math.max(c.width, c.height)) : c.width; el.before.height = Math.max(1, Math.round(el.before.width * c.height / c.width));
   el.before.getContext('2d').drawImage(c, 0, 0, el.before.width, el.before.height);
   shape(c.width, c.height); fresh(); render(0); thumbs();
 }
@@ -59,18 +68,19 @@ function shape(w, h) { el.view.style.aspectRatio = w + ' / ' + h; el.view.style.
 function fresh() { el.view.classList.remove('fresh'); void el.view.offsetWidth; el.view.classList.add('fresh'); }
 
 /* ---------- running the chosen machine ---------- */
-let renderTimer = 0, renderNo = 0;
+let renderTimer = 0, renderNo = 0, rendering = false, saving = 0, again = false;
 function render(delay = 110) { clearTimeout(renderTimer); renderTimer = setTimeout(doRender, delay); }
 async function doRender() {
   if (!state.photo) return;
+  if (saving) { again = true; return; }       // a full-size picture is being made: it is finished first, then the new settings are shown
   const id = state.id, m = BY_ID[id], no = ++renderNo;
-  busy('Working');
+  busy('Working'); rendering = true;
   try {
     const r = await runMain(id, sourceData(m.kind === 'print' ? SIZE.print : SIZE.preview), optsOf(id), bar);
     if (no !== renderNo) return;
     show(r);
   } catch (e) { if (e.message !== 'stale') { console.error(e); toast('That did not work. Try other settings.'); } }
-  finally { if (no === renderNo) busy(null); }
+  finally { if (no === renderNo) { rendering = false; if (!saving) busy(null); } }   // (while saving, the bar belongs to the save)
 }
 function show(r) {
   const m = BY_ID[r.id];
@@ -96,16 +106,20 @@ MACHINES.forEach((m, n) => {
   (m.kind === 'print' ? el.print : el.pic).append(b); cards.set(m.id, b);
 });
 function thumbFrom(id, canvas) {            // a card shows what its machine makes of YOUR photo
-  const t = cards.get(id).firstChild; let c = t.querySelector('canvas');
+  const card = cards.get(id), t = card.firstChild; let c = t.querySelector('canvas');
   if (!c) { c = document.createElement('canvas'); c.width = c.height = 160; t.append(c); }
+  card.dataset.of = photoNo;
   const g = c.getContext('2d'), s = Math.min(canvas.width, canvas.height);
   g.drawImage(canvas, (canvas.width - s) / 2, (canvas.height - s) / 2, s, s, 0, 0, 160, 160);
 }
 async function thumbs() {                   // one after another, on a worker of their own, so the big picture never waits
-  const photo = state.photo, tmp = document.createElement('canvas');
-  for (const m of MACHINES) {
+  const photo = state.photo, no = photoNo, tmp = document.createElement('canvas');
+  // The chosen machine gets its little picture from the big one, so it comes last here and is only made if that never
+  // happened (you chose another machine before it was ready). Before, such a card kept its icon or the last photo's picture.
+  const order = MACHINES.filter((m) => m.id !== state.id).concat(MACHINES.filter((m) => m.id === state.id));
+  for (const m of order) {
     if (state.photo !== photo) return;
-    if (m.id === state.id) continue;         // the chosen one gets its thumb from the big picture
+    if (+cards.get(m.id).dataset.of === no) continue;
     try {
       const r = await runThumb(m.id, sourceData(m.kind === 'print' ? 260 : SIZE.thumb * 2), optsOf(m.id));
       if (state.photo !== photo) return;
@@ -121,6 +135,7 @@ function choose(id, quiet) {
   const m = BY_ID[id]; el.name.textContent = m.name; el.blurb.textContent = m.blurb;
   el.ico.innerHTML = '<svg viewBox="0 0 24 24"><path d="' + ICON[m.icon] + '"/></svg>'; el.ico.classList.remove('popped'); void el.ico.offsetWidth; el.ico.classList.add('popped');
   el.save.textContent = m.kind === 'print' ? 'Save the 3D file' : 'Save the picture'; el.save2.hidden = m.kind !== 'print';
+  if (state.photo) el.save.disabled = m.kind === 'print' && !(current() && current().stl);    // a 3D file has to be made first
   el.note.textContent = m.kind === 'print' ? 'The 3D file is an STL. Open it in your slicer and print it.' : 'Saving makes a full-size version first, so it can take a moment.';
   buildControls();
   if (!quiet && state.photo) { fresh(); render(0); cards.get(id).scrollIntoView({ block: 'nearest', inline: 'center', behavior: still ? 'auto' : 'smooth' }); }
@@ -129,7 +144,7 @@ function choose(id, quiet) {
 /* ---------- the controls, built from the machine's list ---------- */
 function buildControls() {
   const m = BY_ID[state.id], o = optsOf(m.id); el.controls.textContent = ''; let n = 0;
-  const set = (c, v) => { (state.opts[m.id] = state.opts[m.id] || {})[c.id] = v; remember(); if (m.controls.some((x) => x.when)) showHide(); render(); };
+  const set = (c, v) => { state.opts[m.id] = mineOf(m.id); state.opts[m.id][c.id] = v; remember(); if (m.controls.some((x) => x.when)) showHide(); render(); };
   const showHide = () => { const now = optsOf(m.id); for (const c of m.controls) if (c.when) el.controls.querySelector('[data-c="' + c.id + '"]').hidden = !c.when(now); };
   for (const c of m.controls) {
     let node;
@@ -228,23 +243,28 @@ const canvasOf = (r) => { const c = document.createElement('canvas'); c.width = 
 const pngOf = (r) => new Promise((ok) => canvasOf(r).toBlob(ok, 'image/png'));
 function download(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
 async function fullPicture() {              // the picture machines are run once more, big, for saving
-  const id = state.id; busy('Making it full size');
-  try { return await runMain(id, sourceData(SIZE.full), optsOf(id), bar); } finally { busy(null); }
+  const id = state.id; saving++; if (rendering) again = true;      // the preview that was on its way is made again afterwards
+  busy('Making it full size');
+  try { return await runMain(id, sourceData(SIZE.full), optsOf(id), bar); }
+  finally { saving--; if (!saving) { busy(null); if (again) { again = false; render(0); } } }
 }
+const current = () => (state.last && state.last.id === state.id ? state.last : null);   // what the chosen machine made (not the one before it)
+const wait = () => toast('One moment, it is still working.');
 el.save.addEventListener('click', async () => {
   const m = BY_ID[state.id]; if (!state.photo) return;
   try {
-    if (m.kind === 'print') { if (!state.last || !state.last.stl) return; download(new Blob([state.last.stl], { type: 'model/stl' }), 'picture-machines-' + state.last.file + '.stl'); toast('Saved the 3D file. Open it in your slicer.'); return; }
+    if (m.kind === 'print') { const r = current(); if (!r) return wait(); if (!r.stl) return; download(new Blob([r.stl], { type: 'model/stl' }), 'picture-machines-' + r.file + '.stl'); toast('Saved the 3D file. Open it in your slicer.'); return; }
     const r = await fullPicture(); download(await pngOf(r), 'picture-machines-' + m.id + '.png'); toast('Saved, ' + r.w + ' × ' + r.h + ' pixels.');
   } catch (e) { if (e.message !== 'stale') toast('Saving did not work. Try again.'); }
 });
-el.save2.addEventListener('click', async () => { if (state.last) { download(await pngOf(state.last), 'picture-machines-' + state.last.file + '-preview.png'); toast('Saved the preview picture.'); } });
+el.save2.addEventListener('click', async () => { const r = current(); if (!r) return wait(); download(await pngOf(r), 'picture-machines-' + r.file + '-preview.png'); toast('Saved the preview picture.'); });
 if (navigator.canShare && navigator.share) {
   el.share.hidden = false;
   el.share.addEventListener('click', async () => {
     if (!state.photo) return;
     try {
-      const m = BY_ID[state.id], r = m.kind === 'print' ? state.last : await fullPicture(), file = new File([await pngOf(r)], 'picture-machines-' + m.id + '.png', { type: 'image/png' });
+      const m = BY_ID[state.id], r = m.kind === 'print' ? current() : await fullPicture(); if (!r) return wait();
+      const file = new File([await pngOf(r)], 'picture-machines-' + m.id + '.png', { type: 'image/png' });
       if (navigator.canShare({ files: [file] })) await navigator.share({ files: [file], title: 'Made with Picture Machines' }); else toast('This device cannot share pictures from here.');
     } catch (e) { /* closed the share sheet */ }
   });

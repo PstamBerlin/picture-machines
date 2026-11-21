@@ -26,7 +26,7 @@ export function luma(p) {
 
 // one box blur of a Float32 plane, across then down (running sums, so any radius costs the same)
 function boxPlane(src, w, h, r) {
-  if (r < 1) return src;
+  if (r < 1 || w * h <= 0) return src;
   const tmp = new Float32Array(w * h), out = new Float32Array(w * h), n = 2 * r + 1;
   for (let y = 0; y < h; y++) {
     const o = y * w; let s = src[o] * (r + 1);
@@ -40,9 +40,36 @@ function boxPlane(src, w, h, r) {
   }
   return out;
 }
-// a soft (Gaussian-like) blur: three box blurs
+// a small blur done exactly (a real Gaussian). Box blurs only come in whole-pixel widths, so a small blur used to come
+// out much too strong: the small preview was blurred differently from the big saved picture, and the two did not match.
+function gaussPlane(src, w, h, sigma) {
+  const r = Math.max(1, Math.ceil(sigma * 3)), k = new Float32Array(2 * r + 1), tmp = new Float32Array(w * h), out = new Float32Array(w * h); let sum = 0;
+  for (let i = -r; i <= r; i++) { k[i + r] = Math.exp(-(i * i) / (2 * sigma * sigma)); sum += k[i + r]; }
+  for (let i = 0; i < k.length; i++) k[i] /= sum;
+  for (let y = 0; y < h; y++) {
+    const o = y * w;
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      if (x >= r && x < w - r) for (let i = -r; i <= r; i++) s += src[o + x + i] * k[i + r];
+      else for (let i = -r; i <= r; i++) s += src[o + Math.min(w - 1, Math.max(0, x + i))] * k[i + r];
+      tmp[o + x] = s;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const o = y * w, mid = y >= r && y < h - r;
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      if (mid) for (let i = -r; i <= r; i++) s += tmp[o + i * w + x] * k[i + r];
+      else for (let i = -r; i <= r; i++) s += tmp[Math.min(h - 1, Math.max(0, y + i)) * w + x] * k[i + r];
+      out[o + x] = s;
+    }
+  }
+  return out;
+}
+// a soft (Gaussian-like) blur: exact while it is small, three box blurs once it is big (then whole pixels are fine)
 export function blurPlane(src, w, h, sigma) {
-  if (sigma < 0.35) return src;
+  if (sigma < 0.35 || w * h <= 0) return src;
+  if (sigma < 2.5) return gaussPlane(src, w, h, sigma);
   const r = Math.max(1, Math.round(sigma * 0.86));
   return boxPlane(boxPlane(boxPlane(src, w, h, r), w, h, r), w, h, r);
 }
@@ -75,10 +102,15 @@ export function gradient(L, w, h) {
 
 // ink lines the way a comic artist would draw them (XDoG: the difference of two blurs, pushed to black or white).
 // Returns 0 (ink) .. 1 (paper) for every pixel.
-export function inkLines(L, w, h, { sigma = 1.0, k = 1.6, eps = 0.012, phi = 60 } = {}) {
+// Two things make ink here: the dark side of an edge (the two blurs differ), and dark areas as a whole (a soft shade).
+// A difference smaller than `calm` is not an edge, it is the speckle every photo has. Without that, a flat mid-dark
+// colour sat right on the threshold and the speckle was blown up into dirty dots all over it (seen in the big saved
+// picture; the small preview hid it).
+export function inkLines(L, w, h, { sigma = 1.0, k = 1.6, eps = 0.012, phi = 60, calm = 0.008 } = {}) {
   const a = blurPlane(L, w, h, sigma), b = blurPlane(L, w, h, sigma * k), out = new Float32Array(w * h);
   for (let i = 0; i < out.length; i++) {
-    const dgo = a[i] - 0.98 * b[i];
+    const edge = a[i] - b[i], t = clamp((-edge - calm) / calm, 0, 1);       // 0 below `calm`, full strength from twice that
+    const dgo = edge * t * t * (3 - 2 * t) + 0.02 * b[i];
     out[i] = dgo >= eps ? 1 : Math.max(0, 1 + Math.tanh(phi * (dgo - eps)));
   }
   return out;
@@ -109,6 +141,35 @@ export function palette(p, k, seed = 1, sat = 1) {
   for (let it = 0; it < 8; it++) {
     const sum = C.map(() => [0, 0, 0, 0, 0, 0, 0]);
     for (const q of pts) { let bi = 0, bd = 1e9; for (let j = 0; j < C.length; j++) { const dd = (q[3] - C[j][3]) ** 2 + (q[4] - C[j][4]) ** 2 + (q[5] - C[j][5]) ** 2; if (dd < bd) { bd = dd; bi = j; } } const s = sum[bi]; for (let t = 0; t < 6; t++) s[t] += q[t]; s[6]++; }
+    C = C.map((c, j) => (sum[j][6] ? sum[j].slice(0, 6).map((v) => v / sum[j][6]) : c));
+  }
+  return C.map((c) => { const a = (c[0] + c[1] + c[2]) / 3; return [clamp(a + (c[0] - a) * sat), clamp(a + (c[1] - a) * sat), clamp(a + (c[2] - a) * sat)].map(Math.round); });
+}
+// The same job, done so that it always gives the same answer for the same picture, whatever size the picture is.
+// palette() starts from pixels picked by chance, so the small preview and the big saved picture could end up with
+// different colours (a pink sky in one, a cream sky in the other). Here the picture's colours are first gathered into
+// little bins; the fullest bin is the first colour, and each next colour is the bin that is both well filled and far
+// from the colours already chosen. Then the usual k-means tidies them. Nothing is left to chance.
+export function paletteSteady(p, k, sat = 1) {
+  const bins = new Map(), d = p.d, n = p.w * p.h, G = 6;
+  for (let q = 0; q < n; q++) {
+    const i = q * 4, l = rgb2lab(d[i], d[i + 1], d[i + 2]), key = Math.round(l[0] / G) * 10000 + Math.round(l[1] / G) * 100 + Math.round(l[2] / G);
+    let b = bins.get(key); if (!b) bins.set(key, b = [0, 0, 0, 0, 0, 0, 0]);
+    b[0] += d[i]; b[1] += d[i + 1]; b[2] += d[i + 2]; b[3] += l[0]; b[4] += l[1]; b[5] += l[2]; b[6]++;
+  }
+  const pts = [...bins.values()].map((b) => [b[0] / b[6], b[1] / b[6], b[2] / b[6], b[3] / b[6], b[4] / b[6], b[5] / b[6], b[6]]).sort((a, b) => b[6] - a[6] || a[3] - b[3]);
+  const d2 = (a, b) => (a[3] - b[3]) ** 2 + (a[4] - b[4]) ** 2 + (a[5] - b[5]) ** 2;
+  const cen = [pts[0]], dm = pts.map((q) => d2(q, pts[0]));
+  while (cen.length < k) {
+    let best = 0, bi = -1;
+    for (let j = 0; j < pts.length; j++) { const sc = dm[j] * Math.sqrt(pts[j][6]); if (sc > best) { best = sc; bi = j; } }
+    if (bi < 0) break;                                  // the picture has fewer colours than were asked for
+    cen.push(pts[bi]); for (let j = 0; j < pts.length; j++) dm[j] = Math.min(dm[j], d2(pts[j], pts[bi]));
+  }
+  let C = cen.map((c) => c.slice(0, 6));
+  for (let it = 0; it < 8; it++) {
+    const sum = C.map(() => [0, 0, 0, 0, 0, 0, 0]);
+    for (const q of pts) { let bi = 0, bd = 1e9; for (let j = 0; j < C.length; j++) { const dd = (q[3] - C[j][3]) ** 2 + (q[4] - C[j][4]) ** 2 + (q[5] - C[j][5]) ** 2; if (dd < bd) { bd = dd; bi = j; } } const t = sum[bi]; for (let c = 0; c < 6; c++) t[c] += q[c] * q[6]; t[6] += q[6]; }
     C = C.map((c, j) => (sum[j][6] ? sum[j].slice(0, 6).map((v) => v / sum[j][6]) : c));
   }
   return C.map((c) => { const a = (c[0] + c[1] + c[2]) / 3; return [clamp(a + (c[0] - a) * sat), clamp(a + (c[1] - a) * sat), clamp(a + (c[2] - a) * sat)].map(Math.round); });

@@ -1,7 +1,7 @@
 // Picture Machines: the machines that make a picture. Each one takes a picture { w, h, d } and its
 // settings and gives back { out, stats }. They run in the worker; env.canvas(w, h) makes a drawing
 // surface and env.progress(0..1) tells the page how far along we are.
-import { clamp, lerp, smooth, rng, pic, luma, blur, blurPlane, gradient, inkLines, palette, nearestMaker, resize, saturate, hex, rgb2lab, distance } from './lib.js?v=e8a36fc0';
+import { clamp, lerp, smooth, rng, pic, luma, blur, blurPlane, gradient, inkLines, palette, paletteSteady, nearestMaker, resize, saturate, hex, rgb2lab, distance } from './lib.js?v=566d155f';
 
 const sizeOf = (p) => Math.max(p.w, p.h);
 const hash = (x, y, s = 0) => { let n = (x * 374761393 + y * 668265263 + s * 2147483647) | 0; n = Math.imul(n ^ (n >>> 13), 1274126177); return ((n ^ (n >>> 16)) >>> 0) / 4294967296; };
@@ -99,10 +99,17 @@ export function comic(src, o, env) {
   const { w, h } = src, S = sizeOf(src), u = S / 1000, stats = [];
   const style = o.style, base = saturate(blur(src, 1.3 * u), style === 'manga' ? 0 : o.punch, 1.08), L = luma(src);
   const ncol = style === 'poster' ? Math.min(o.colors, 6) : o.colors;
-  const pal = palette(base, ncol, 3, style === 'poster' ? 1.25 : 1.05), near = nearestMaker(pal);
+  // the colours are chosen from a small copy of the picture, always the same size, and without any chance in it: before,
+  // the small preview and the big saved picture could end up with different colours (a pink sky in one, a cream sky in the other)
+  const pal = paletteSteady(resize(base, ...(w >= h ? [160, Math.max(1, Math.round(160 * h / w))] : [Math.max(1, Math.round(160 * w / h)), 160])), ncol, style === 'poster' ? 1.25 : 1.05), near = nearestMaker(pal);
   const lines = inkLines(L, w, h, { sigma: (0.7 + o.ink * 0.55) * u, eps: 0.006 + 0.004 * o.ink, phi: 70 });
   env.progress(0.35);
-  const out = pic(w, h), d = out.d, b = base.d, cell = Math.max(3, o.dots * u * 5.5), rad = Math.PI / 180;
+  const out = pic(w, h), d = out.d, cell = Math.max(3, o.dots * u * 5.5), rad = Math.PI / 180;
+  // A printing dot takes its size from the brightness under it. That brightness is smoothed over about half a dot first:
+  // read pixel by pixel, the speckle of a photo (and the little squares a JPG is saved in) made the dots ragged and blotchy
+  // in the big saved picture, which the small preview never showed.
+  const Ls = blurPlane(L, w, h, Math.max(1, cell * 0.5));
+  const b = style === 'press' ? saturate(blur(src, Math.max(1.3 * u, cell * 0.5)), o.punch, 1.08).d : base.d;
   const paper = style === 'manga' ? [250, 250, 248] : style === 'retro' ? [248, 240, 220] : [252, 250, 244];
   const slip = o.slip ? Math.max(1, Math.round(1.6 * u)) : 0, used = new Uint32Array(pal.length), plate = [0, 0, 0, 0];
   for (let y = 0; y < h; y++) {
@@ -118,13 +125,13 @@ export function comic(src, o, env) {
         plate[0] += cc; plate[1] += cm; plate[2] += cy; plate[3] += ck;
         r = paper[0] * (1 - cc * 0.94) * (1 - cm * 0.12) * (1 - ck * 0.9); g = paper[1] * (1 - cc * 0.32) * (1 - cm * 0.9) * (1 - cy * 0.07) * (1 - ck * 0.9); bl = paper[2] * (1 - cc * 0.06) * (1 - cm * 0.42) * (1 - cy * 0.95) * (1 - ck * 0.88);
       } else if (style === 'manga') {
-        const v = blurLum(L, q), tone = v < 0.2 ? 1 : v > 0.66 ? 0 : (0.66 - v) / 0.46 * 0.85;
+        const v = Ls[q], tone = v < 0.2 ? 1 : v > 0.66 ? 0 : (0.66 - v) / 0.46 * 0.85;
         const cov = v < 0.2 ? 1 : dot(x, y, 45 * rad, cell * 0.8, tone);
         r = g = bl = lerp(paper[0], 26, cov);
       } else {
         const j = near(b[i], b[i + 1], b[i + 2]); used[j]++; const c = pal[j]; r = c[0]; g = c[1]; bl = c[2];
         if (style === 'retro') {                 // Ben-Day dots: the shadows are the same colour, printed again in dots
-          const v = L[q], cov = dot(x, y, 45 * rad, cell, clamp((0.72 - v) * 1.5, 0, 0.9));
+          const v = Ls[q], cov = dot(x, y, 45 * rad, cell, clamp((0.72 - v) * 1.5, 0, 0.9));
           r = lerp(lerp(paper[0], r, 0.9), r * 0.62, cov); g = lerp(lerp(paper[1], g, 0.9), g * 0.6, cov); bl = lerp(lerp(paper[2], bl, 0.9), bl * 0.66, cov);
         }
         if (style === 'poster' && L[q] < 0.2) { r = 24; g = 18; bl = 30; }
@@ -140,7 +147,6 @@ export function comic(src, o, env) {
   if (style === 'press') stats.push('plates: ' + ['cyan', 'magenta', 'yellow', 'black'].map((n, k) => `${n} ${Math.round(plate[k] / (w * h) * 100)}%`).join(', '));
   else if (style !== 'manga') stats.push(`${pal.length} flat colours`);
   return { out, stats };
-  function blurLum(Lp, q) { return Lp[q]; }
 }
 
 /* ------------------------------------------------------------------ pixel
