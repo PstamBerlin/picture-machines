@@ -389,3 +389,25 @@ html[data-style="poster"][data-glass] .view{border-radius:26px 26px 26px 8px}
 
 /* the Old look switch: on a phone it joins the other two in their own row */
 @media (max-width: 430px){.bar{column-gap:10px}.bar .tog.glasstog{margin-left:0;order:5;gap:6px;letter-spacing:.02em}.bar .tog.oldtog{margin-left:auto}}
+
+/* G2 corners: soft squircle (Chrome 139+; other browsers keep plain rounding) */
+:root{--g2:1.35}
+.mark,
+.panel,
+.ico,
+html[data-glass] .panel,
+html[data-glass] .drop,
+html[data-glass] .view,
+html[data-glass] .card,
+html[data-glass] .card .thumb,
+html[data-glass] #cardpill,
+html[data-glass] .seg,
+html[data-glass] .seg button,
+html[data-glass] .seg .pill,
+html[data-glass] .bar,
+html[data-style="poster"] .panel,
+html[data-style="poster"] .drop,
+html[data-style="poster"] .card .thumb,
+html[data-style="poster"][data-glass] .panel,
+html[data-style="poster"][data-glass] .drop,
+html[data-style="poster"][data-glass] .view{corner-shape:superellipse(var(--g2))}
